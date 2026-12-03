@@ -1,0 +1,151 @@
+name: Build Tefillin B'Derech (APK + optional Play AAB)
+
+on:
+  workflow_dispatch:
+    inputs:
+      build_play_aab:
+        description: "Also build a signed Google Play AAB (requires signing secrets)"
+        required: true
+        type: boolean
+        default: false
+  push:
+    branches: [main, master]
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: android-build-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  VITE_SUPABASE_URL: ${{ secrets.VITE_SUPABASE_URL }}
+  VITE_SUPABASE_ANON_KEY: ${{ secrets.VITE_SUPABASE_ANON_KEY }}
+  VITE_AUTH_REDIRECT_URL: ${{ vars.VITE_AUTH_REDIRECT_URL }}
+
+jobs:
+  android:
+    name: Verify and build Android
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Get source
+        uses: actions/checkout@v4
+
+      - name: Install Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Install Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Install Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install Android API 36 tools
+        run: sdkmanager 'platform-tools' 'platforms;android-36' 'build-tools;36.0.0'
+
+      - name: Install project packages (retry transient registry errors)
+        shell: bash
+        run: |
+          set -e
+          for attempt in 1 2 3; do
+            if npm install --no-audit --no-fund; then exit 0; fi
+            echo "npm install attempt ${attempt} failed; retrying..."
+            sleep $((attempt * 10))
+          done
+          echo "::error::Dependencies could not be installed. Check npm registry access and package versions."
+          exit 1
+
+      - name: Verify project structure and Android patches
+        run: npm run verify
+
+      - name: Build web application (TypeScript + Vite)
+        run: npm run build
+
+      - name: Create native Android project
+        run: npx cap add android
+
+      - name: Configure Gradle cache
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Sync Capacitor plugins and web assets
+        run: npx cap sync android
+
+      - name: Set Android SDK levels to API 36
+        run: node scripts/patch-android-api.mjs
+
+      - name: Configure Android deep links and reminder permission
+        run: node scripts/patch-android-manifest.mjs
+
+      - name: Build installable debug APK
+        working-directory: android
+        run: |
+          chmod +x gradlew
+          ./gradlew --no-daemon assembleDebug
+
+      - name: Verify APK exists and is signed
+        run: |
+          set -euo pipefail
+          APK="android/app/build/outputs/apk/debug/app-debug.apk"
+          test -s "$APK"
+          "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify --verbose "$APK"
+          sha256sum "$APK" | tee "${APK}.sha256"
+          echo "APK verified: $APK"
+
+      - name: Prepare optional Google Play signing key
+        id: signing
+        if: ${{ inputs.build_play_aab == true }}
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          for name in ANDROID_KEYSTORE_BASE64 ANDROID_KEYSTORE_PASSWORD ANDROID_KEY_ALIAS ANDROID_KEY_PASSWORD; do
+            if [ -z "${!name:-}" ]; then
+              echo "::error::AAB requested, but secret ${name} is missing. Add all Android signing secrets or run again with the AAB option disabled."
+              exit 1
+            fi
+          done
+          echo "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$RUNNER_TEMP/release-upload-key.jks"
+          echo "configured=true" >> "$GITHUB_OUTPUT"
+
+      - name: Configure release signing
+        if: ${{ steps.signing.outputs.configured == 'true' }}
+        working-directory: android
+        env:
+          ANDROID_KEYSTORE_PATH: ${{ runner.temp }}/release-upload-key.jks
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: node ../scripts/configure-android-signing.mjs
+
+      - name: Build signed Google Play AAB
+        if: ${{ steps.signing.outputs.configured == 'true' }}
+        working-directory: android
+        env:
+          ANDROID_KEYSTORE_PATH: ${{ runner.temp }}/release-upload-key.jks
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: ./gradlew --no-daemon bundleRelease
+
+      - name: Upload APK and optional AAB
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: tefillin-baderech-android-${{ github.run_number }}
+          path: |
+            android/app/build/outputs/apk/debug/app-debug.apk
+            android/app/build/outputs/apk/debug/app-debug.apk.sha256
+            android/app/build/outputs/bundle/release/app-release.aab
+          if-no-files-found: error
+          retention-days: 30
